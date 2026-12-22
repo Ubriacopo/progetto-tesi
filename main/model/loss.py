@@ -9,6 +9,16 @@ from torch.nn.functional import logsigmoid
 from main.utils.logging import make_logger
 
 
+def normalize_embeddings(x: Tensor) -> Tensor:
+    epsilon = 1e-12
+    if x.dtype in (torch.float16, torch.bfloat16):
+        epsilon = torch.finfo(x.dtype).eps
+        x = x.float()
+    norm = torch.linalg.vector_norm(x, dim=-1, keepdim=True)
+    # Keep zero-vector gradients finite even when earlier layers used float16.
+    return x / norm.masked_fill(norm == 0, 1).clamp_min(epsilon)
+
+
 @torch.no_grad()
 def siglip_random_baseline(loss_fn, a, b):
     # shuffle targets to break alignment
@@ -74,14 +84,13 @@ class SiglipLoss(nn.Module):
         :return:
         """
         # Normalization
-        za = F.normalize(za, dim=-1)
+        za = normalize_embeddings(za)
         if self.stop_grad_target:
             zb = zb.detach()
 
-        zb = F.normalize(zb, dim=-1)
+        zb = normalize_embeddings(zb)
         if zb_negative is not None:
-            zb_negative = F.normalize(zb_negative, dim=-1)
-            zb_negative = zb_negative.detach()
+            zb_negative = normalize_embeddings(zb_negative.detach())
             zb = torch.cat([zb, zb_negative], dim=0)
 
         t = self.logit_scale()

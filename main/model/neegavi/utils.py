@@ -40,9 +40,6 @@ def top_k_hits_from_sim(sim: torch.Tensor, ks: tuple[int, ...]) -> dict[int, tor
     return out
 
 
-import torch
-
-
 def retrieval_metrics_chunked(
         f: torch.Tensor,
         e: torch.Tensor,
@@ -59,6 +56,12 @@ def retrieval_metrics_chunked(
 
     device = f.device
     n = f.size(0)
+    if n == 0:
+        raise ValueError("Retrieval metrics require at least one paired embedding")
+
+    # Keep dot products and row sums out of half precision even under autocast.
+    dtype = torch.promote_types(torch.float32, torch.promote_types(f.dtype, e.dtype))
+    e = e.to(dtype)
     cols = torch.arange(n, device=device)
 
     # positive similarities = diagonal of f @ e.T
@@ -67,14 +70,16 @@ def retrieval_metrics_chunked(
     recall_sums = {k: torch.zeros((), device=device, dtype=torch.float32) for k in top_k}
     sim_diag_sum = torch.zeros((), device=device, dtype=torch.float32)
     margin_sum = torch.zeros((), device=device, dtype=torch.float32)
+    all_finite = torch.ones((), device=device, dtype=torch.bool)
 
     for s in range(0, n, chunk_size):
         t = min(s + chunk_size, n)
 
-        f_chunk = f[s:t]  # (B, D)
-        sim = f_chunk @ e.T  # (B, N)
+        with torch.autocast(device_type=device.type, enabled=False):
+            sim = f[s:t].to(dtype) @ e.T  # (B, N)
+        all_finite &= sim.isfinite().all()
 
-        rows = torch.arange(s, t, device=device)  # global row ids
+        rows = cols[s:t]
         local_rows = torch.arange(t - s, device=device)  # local row ids within chunk
 
         pos = sim[local_rows, rows]  # exact diagonal entries from sim
@@ -84,7 +89,6 @@ def retrieval_metrics_chunked(
         greater = (sim > pos_col).sum(dim=1)
 
         equal = (sim == pos_col)
-        rows = torch.arange(s, t, device=device)
         tie_before = (equal & (cols[None, :] < rows[:, None])).sum(dim=1)
 
         rank = greater + tie_before + 1  # 1-based rank
@@ -106,6 +110,9 @@ def retrieval_metrics_chunked(
             margin_sum += (pos - neg_mean).to(torch.float32).sum()
         else:
             margin_sum += torch.zeros((), device=device, dtype=torch.float32)
+
+    if not all_finite:
+        raise ValueError("Retrieval metrics received non-finite similarities")
 
     mrr = rr_sum / n
     recalls = {k: recall_sums[k] / n for k in top_k}

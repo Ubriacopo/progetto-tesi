@@ -7,6 +7,18 @@ import torch
 from main.utils.logging import make_logger
 
 
+def dequantize_tensor(data: torch.Tensor, scales: torch.Tensor, dtype=torch.float16) -> torch.Tensor:
+    if dtype != torch.float16:
+        return data.to(dtype=dtype) * scales.to(dtype=dtype)
+
+    # Rounded scales in existing shards can reconstruct slightly beyond the FP16 limit.
+    scales = scales.to(dtype=dtype)
+    # Keep corrupt scales visible while saturating overflows from finite scales.
+    scales = scales.masked_fill(scales.isinf(), float("nan"))
+    values = data.to(dtype=dtype, copy=True).mul_(scales)
+    return values.nan_to_num_(nan=float("nan"))
+
+
 class Float16ToInt8Quantizer:
     to_warn_on_fp32: bool = True
 
@@ -25,6 +37,9 @@ class Float16ToInt8Quantizer:
             Float16ToInt8Quantizer.to_warn_on_fp32 = False
             x = x.half()
 
+        if not (x.abs() <= torch.finfo(torch.float16).max).all():
+            raise ValueError("Quantization requires finite values within the float16 range")
+
         # Compute in float32: 1e-8 rounds to zero in float16, including padded rows.
         min_scale = max(self.eps, torch.finfo(torch.float16).tiny * torch.finfo(torch.float16).eps)
         scales = x.float().abs().amax(dim=-1, keepdim=True) / float(self.scale_range[1])
@@ -34,29 +49,31 @@ class Float16ToInt8Quantizer:
         return quantized, scales
 
     def dequantize(self, t: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-        return (t.half() * scales).half()
+        return dequantize_tensor(t, scales)
 
     def check_loss(self, og: torch.Tensor, new: torch.Tensor, scales: torch.Tensor) \
             -> tuple[torch.Tensor, torch.Tensor]:
-        og = og.reshape(-1, og.shape[-1])  # To 2D
+        og = og.float().reshape(-1, og.shape[-1])  # To 2D
         mask = og.norm(dim=-1) > 0  # When norm not zero the row is valid (used)
         og = og[mask]
 
         og = torch.nn.functional.normalize(og, dim=-1)
 
-        new = self.dequantize(new, scales)
+        new = self.dequantize(new, scales).float()
         new = new.reshape(-1, new.shape[-1])[mask]
         new = torch.nn.functional.normalize(new, dim=-1)
 
         self_cos = (og * og).sum(dim=1)
         similarity = (og * new).sum(dim=1)
+        if self_cos.numel() == 0:
+            return self_cos, similarity
 
-        self_similarity = self_cos.mean()
-        if not math.isclose(float(self_similarity.mean().item()), 1., rel_tol=1e-4):
-            self.logger.warning("[SANITY CHECK FAILED] self-cos-sim:" + str(self_similarity))
+        self_similarity = self_cos.mean().item()
+        if not math.isclose(self_similarity, 1., rel_tol=1e-4):
+            self.logger.warning("[SANITY CHECK FAILED] self-cos-sim: %s", self_similarity)
 
-        if float(similarity.mean().item()) < 0.7:
-            self.logger.warning("You loose some information on this sample be wary! "
-                                "Similarity of:" + str(similarity.mean()))
+        mean_similarity = similarity.mean().item()
+        if mean_similarity < 0.7:
+            self.logger.warning("Low quantization similarity: %s", mean_similarity)
 
-        return (og * og).sum(dim=1), (og * new).sum(dim=1)
+        return self_cos, similarity

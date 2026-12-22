@@ -11,26 +11,28 @@ class MaskedAttnPool(nn.Module):
 
     def forward(self, z, mask, dim):
         # z: [..., N, D], mask: [..., N] or None
-        w = self.scorer(z).squeeze(-1)  # [..., N]
         if mask is None:
+            w = self.scorer(z).squeeze(-1)
             a = w.softmax(dim=dim).unsqueeze(-1)  # [..., N, 1]
             return (z * a).sum(dim=dim)
 
         m = mask.to(torch.bool)
-        while m.dim() < w.dim():
-            m = m.unsqueeze(-1)  # broadcast to w
-        m = m.expand_as(w)  # [..., N]
+        while m.dim() < z.dim() - 1:
+            m = m.unsqueeze(-1)
+        m = m.expand(z.shape[:-1])
+        z = z.masked_fill(~m.unsqueeze(-1), 0)
+        w = self.scorer(z).squeeze(-1)
 
         # mask invalid positions
         w = w.masked_fill(~m, float('-inf'))
 
         # handle rows with all-masked (would give NaNs)
         all_masked = (~m).all(dim=dim, keepdim=True)  # [..., 1]
-        w = torch.where(all_masked.expand_as(w), torch.zeros_like(w), w)
+        w = w.masked_fill(all_masked, 0)
 
         a = w.softmax(dim=dim)  # [..., N]
         a = a * m  # zero-out invalids
-        denom = a.sum(dim=dim, keepdim=True).clamp_min(torch.finfo(a.dtype).tiny)
+        denom = a.sum(dim=dim, keepdim=True).masked_fill(all_masked, 1)
         a = (a / denom).unsqueeze(-1)  # [..., N, 1]
         return (z * a).sum(dim=dim)
 
@@ -58,7 +60,7 @@ class MaskedAvgPooling(nn.Module):
     def forward(self, z: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         mask = mask.detach().unsqueeze(-1).float()
         denominator = mask.sum(dim=1).clamp_min(1.0)
-        return (z * mask).sum(dim=1) / denominator
+        return (z.masked_fill(mask == 0, 0) * mask).sum(dim=1) / denominator
 
 
 class ClsPooling(nn.Module):

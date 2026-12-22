@@ -5,7 +5,6 @@ from typing import Optional, Literal
 import torch
 from lightning.pytorch.utilities.types import OptimizerLRScheduler
 from torch import nn
-from torch.nn import functional as F
 from transformers import get_cosine_schedule_with_warmup
 
 from main.core_data.utils import unflatten, dequantize
@@ -13,7 +12,7 @@ from main.model.VATE.constrastive_model import MaskedContrastiveModel, MaskedCon
 from main.model.blocks.pooling import ClsPooling, MaskedAvgPooling
 from main.model.blocks.time_masked import TimeMaskSwitchableProperties
 from main.model.blocks.xattention import GatedXAttentionBlock
-from main.model.loss import SiglipLoss, siglip_random_baseline
+from main.model.loss import SiglipLoss, normalize_embeddings, siglip_random_baseline
 from main.model.neegavi.moco import MoCoAble
 from main.model.neegavi.model import EegInterAviModel
 from main.model.neegavi.train_utils import KdTrainDataModule
@@ -203,9 +202,9 @@ class EasyEegAviKdVateMaskedModule(MoCoAble):
             if not valid_both.any():
                 continue
 
-            f = F.normalize(stud_out.cls[valid_both], dim=-1)
-            e = F.normalize(self.y_mean(mv, valid_both), dim=-1)
-            b = F.normalize(self.y_mean(stud_out.multimodal_outs["eeg"], valid_both), dim=-1)
+            f = normalize_embeddings(stud_out.cls[valid_both])
+            e = normalize_embeddings(self.y_mean(mv, valid_both))
+            b = normalize_embeddings(self.y_mean(stud_out.multimodal_outs["eeg"], valid_both))
 
             entry = self._validation_pairs.setdefault(k, {"f": [], "e": [], "b": []})
             entry["f"].append(f)
@@ -359,8 +358,8 @@ class EasyEegAviKdVateMaskedModule(MoCoAble):
 
             # ---- KD diagnostic: positive-pair cosine similarity ----
             # Assumes last dim is embedding dim.
-            s = F.normalize(student_data.reshape(-1, student_data.shape[-1]), dim=-1)
-            t = F.normalize(teacher_data.reshape(-1, teacher_data.shape[-1]), dim=-1)
+            s = normalize_embeddings(student_data.reshape(-1, student_data.shape[-1]))
+            t = normalize_embeddings(teacher_data.reshape(-1, teacher_data.shape[-1]))
             pos_cos = (s * t).sum(dim=-1).mean()
             self.log(f"{step_type}/kd/{key}/cos", pos_cos, on_epoch=True, on_step=is_train, prog_bar=False)
             # Cosine gap against in-batch negatives

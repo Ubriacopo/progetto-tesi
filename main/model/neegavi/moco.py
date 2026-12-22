@@ -2,7 +2,8 @@ from abc import abstractmethod, ABC
 
 import lightning
 import torch
-from torch.nn import functional as F
+
+from main.model.loss import normalize_embeddings
 
 
 class MoCoAble(ABC, lightning.LightningModule):
@@ -23,7 +24,7 @@ class MoCoAble(ABC, lightning.LightningModule):
     @torch.no_grad()
     def moco_init_queue(self, key: str, dim: int, device):
         if key not in self.moco_queue:
-            q = F.normalize(torch.randn(self.queue_size, dim, device=device), dim=-1)
+            q = normalize_embeddings(torch.randn(self.queue_size, dim, device=device))
 
             self.register_buffer(f"moco_queue_{key}", q)
             self.register_buffer(f"queue_ptr_{key}", torch.zeros((), dtype=torch.long, device=device))
@@ -33,7 +34,7 @@ class MoCoAble(ABC, lightning.LightningModule):
 
     @torch.no_grad()
     def moco_enqueue(self, key: str, x: torch.Tensor):
-        x = F.normalize(x.detach(), dim=-1)
+        x = normalize_embeddings(x.detach())
         ptr_buf = self.queue_ptr[key]
 
         if x.size(0) > self.queue_size:

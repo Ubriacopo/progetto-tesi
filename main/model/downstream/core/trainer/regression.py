@@ -47,60 +47,62 @@ class RegressionTrainer(lightning.LightningModule, ABC):
     def extract_target(self, batch):
         pass
 
-    def training_step(self, batch):
-        # Labels
+    def _masked_predictions(self, batch):
         y = self.extract_target(batch).reshape(-1, self.out_dim)
+        valid = y.isfinite()
+        targets = y[valid]
+        if targets.numel() == 0:
+            return None
+
         x = dequantize(batch, self.default_dequantize_keys)
         pred = self.model(x).reshape_as(y)
+        return pred, y, valid, targets
 
-        loss = F.mse_loss(pred, y)
-        self.train_rmse.update(pred, y)
-        self.log("train_loss", loss, prog_bar=True, batch_size=y.numel())
+    def training_step(self, batch):
+        result = self._masked_predictions(batch)
+        if result is None:
+            return None
+        pred, _, valid, targets = result
+        predictions = pred[valid]
+
+        loss = F.mse_loss(predictions, targets)
+        self.train_rmse.update(predictions, targets)
+        self.log("train_loss", loss, prog_bar=True, batch_size=targets.numel())
         self.log("train_rmse", self.train_rmse, prog_bar=True)
         return loss
 
     def validation_step(self, batch):
-        y = self.extract_target(batch).reshape(-1, self.out_dim)
-        x = dequantize(batch, self.default_dequantize_keys)
-        pred: torch.Tensor = self.model(x).reshape_as(y)
-
-        loss = F.mse_loss(pred, y)
-        self.val_rmse.update(pred, y)
-        self.val_mae.update(pred, y)
-
-        self.log("val_loss", loss, prog_bar=True, batch_size=y.numel())
-        self.log("val_rmse", self.val_rmse, prog_bar=True)
-        self.log("val_mae", self.val_mae, prog_bar=True, on_step=False, on_epoch=True)
-
-        # Per-dimension metrics
-        for i in range(self.out_dim):
-            self.val_rmse_dims[i].update(pred[:, i], y[:, i])
-            self.val_mae_dims[i].update(pred[:, i], y[:, i])
-
-            self.log(f"val_rmse_dim_{i}", self.val_rmse_dims[i], on_step=False, on_epoch=True)
-            self.log(f"val_mae_dim_{i}", self.val_mae_dims[i], on_step=False, on_epoch=True)
-
-        return loss
+        return self._evaluation_step(
+            batch, "val", self.val_rmse, self.val_mae, self.val_rmse_dims, self.val_mae_dims
+        )
 
     def test_step(self, batch):
-        y = self.extract_target(batch).reshape(-1, self.out_dim)
-        x = dequantize(batch, self.default_dequantize_keys)
-        pred = self.model(x).reshape_as(y)
+        return self._evaluation_step(
+            batch, "test", self.test_rmse, self.test_mae, self.test_rmse_dims, self.test_mae_dims
+        )
 
-        loss = F.mse_loss(pred, y)
-        self.test_rmse.update(pred, y)
-        self.test_mae.update(pred, y)
+    def _evaluation_step(self, batch, stage, rmse, mae, rmse_dims, mae_dims):
+        result = self._masked_predictions(batch)
+        if result is None:
+            return None
+        pred, y, valid, targets = result
+        predictions = pred[valid]
+        loss = F.mse_loss(predictions, targets)
+        rmse.update(predictions, targets)
+        mae.update(predictions, targets)
+        self.log(f"{stage}_loss", loss, prog_bar=True, batch_size=targets.numel())
+        self.log(f"{stage}_rmse", rmse, prog_bar=True)
+        self.log(f"{stage}_mae", mae, prog_bar=True, on_step=False, on_epoch=True)
 
-        self.log("test_loss", loss, prog_bar=True, batch_size=y.numel())
-        self.log("test_rmse", self.test_rmse, prog_bar=True)
-        self.log("test_mae", self.test_mae, prog_bar=True, on_step=False, on_epoch=True)
-
-        # Per-dimension metrics
         for i in range(self.out_dim):
-            self.test_rmse_dims[i].update(pred[:, i], y[:, i])
-            self.test_mae_dims[i].update(pred[:, i], y[:, i])
-
-            self.log(f"test_rmse_dim_{i}", self.test_rmse_dims[i], on_step=False, on_epoch=True)
-            self.log(f"test_mae_dim_{i}", self.test_mae_dims[i], on_step=False, on_epoch=True)
+            rows = valid[:, i]
+            dimension_targets = y[rows, i]
+            if dimension_targets.numel() == 0:
+                continue
+            dimension_predictions = pred[rows, i]
+            rmse_dims[i].update(dimension_predictions, dimension_targets)
+            mae_dims[i].update(dimension_predictions, dimension_targets)
+            self.log(f"{stage}_rmse_dim_{i}", rmse_dims[i], on_step=False, on_epoch=True)
+            self.log(f"{stage}_mae_dim_{i}", mae_dims[i], on_step=False, on_epoch=True)
 
         return loss

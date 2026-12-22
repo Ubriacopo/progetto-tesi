@@ -4,13 +4,17 @@ from torch import nn
 from torch.nn import functional as F
 
 from main.core_data.quantization import Float16ToInt8Quantizer
+from main.core_data.utils import dequantize as dequantize_pretraining
 from main.model.blocks.dropout import BernoulliSupportsModalityDropout
 from main.model.blocks.kd import KDHead
 from main.model.blocks.modality_stream import ModalityStream
+from main.model.blocks.pooling import MaskedAttnPool, MaskedAvgPooling
 from main.model.blocks.xattention import GatedXAttentionBlock, MaskedCrossAttention, GatedXAttentionFactory, GatedXAttentionCustomArgs
 from main.model.blocks.time_masked import TimeMaskSwitchableProperties
+from main.model.downstream.core.utils import dequantize as dequantize_downstream
 from main.model.loss import SiglipLoss
 from main.model.neegavi.model import EegInterAviModel, EegInterAviModelConfiguration
+from main.model.neegavi.utils import retrieval_metrics_chunked
 
 
 class Adapter(nn.Module):
@@ -137,8 +141,6 @@ def test_fp16_missing_modality_has_finite_kd_gradients():
 
 
 def test_fp16_attention_pool_handles_fully_masked_rows():
-    from main.model.blocks.pooling import MaskedAttnPool
-
     pool = MaskedAttnPool(4).half()
     x = torch.randn(2, 2, 4, dtype=torch.float16, requires_grad=True)
     result = pool(x, torch.tensor([[False, False], [True, True]]), dim=1)
@@ -146,3 +148,87 @@ def test_fp16_attention_pool_handles_fully_masked_rows():
     assert result[0].eq(0).all()
     result.sum().backward()
     assert torch.isfinite(x.grad).all()
+
+
+def test_fp16_dequantization_preserves_finite_extremes_in_existing_shards():
+    quantizer = Float16ToInt8Quantizer()
+    limit = torch.finfo(torch.float16).max
+    expected = torch.tensor([[limit, -limit]], dtype=torch.float16)
+    codes = torch.tensor([[127, -127]], dtype=torch.int8)
+    scales = torch.tensor([[516.0]], dtype=torch.float16)
+    stored = {"eeg": {"data": codes, "scales": scales, "mask": torch.tensor([True])}}
+
+    q, s = quantizer.quantize(expected)
+    torch.testing.assert_close(quantizer.dequantize(q, s), expected)
+    torch.testing.assert_close(quantizer.dequantize(codes, scales), expected)
+    pretraining = dequantize_pretraining(["eeg"], {"student": stored})
+    torch.testing.assert_close(pretraining["student"]["eeg"]["data"], expected)
+    torch.testing.assert_close(dequantize_downstream(stored, ["eeg"])["eeg", "data"], expected)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_quantization_rejects_nonfinite_inputs(value):
+    with pytest.raises(ValueError, match="requires finite values"):
+        Float16ToInt8Quantizer().quantize(torch.tensor([[value]], dtype=torch.float16))
+
+
+def test_quantization_similarity_handles_inputs_that_round_to_zero():
+    quantizer = Float16ToInt8Quantizer()
+    data = torch.tensor([[1e-8, 0.]], dtype=torch.float32)
+    codes, scales = quantizer.quantize(data)
+    self_similarity, similarity = quantizer.check_loss(data, codes, scales)
+    torch.testing.assert_close(self_similarity, torch.ones(1))
+    torch.testing.assert_close(similarity, torch.zeros(1))
+
+
+@pytest.mark.parametrize("when", ["query", "target"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_retrieval_rejects_bad_pairs_instead_of_granting_rank_one(when, value):
+    queries = torch.eye(2)
+    targets = torch.eye(2)
+    embeddings = queries if when == "query" else targets
+    embeddings[1, 1] = value
+    with pytest.raises(ValueError, match="non-finite similarities"):
+        retrieval_metrics_chunked(queries, targets, chunk_size=1)
+
+
+def test_retrieval_preserves_finite_ranks_and_tie_breaks_across_chunks():
+    embeddings = torch.tensor([[1., 0.], [1., 0.], [0., 1.]], dtype=torch.float16)
+    result = retrieval_metrics_chunked(embeddings, embeddings, top_k=(1, 2), chunk_size=1)
+    assert result["recalls"][1].item() == pytest.approx(2 / 3)
+    assert result["recalls"][2].item() == pytest.approx(1)
+    assert result["mrr"].item() == pytest.approx(5 / 6)
+
+
+def test_fp16_siglip_zero_embeddings_have_finite_loss_and_gradients():
+    loss_fn = SiglipLoss()
+    queries = torch.tensor([[0., 0.], [1., 0.]], dtype=torch.float16, requires_grad=True)
+    positives = torch.tensor([[0., 1.], [0., 0.]], dtype=torch.float16, requires_grad=True)
+    negatives = torch.zeros(1, 2, dtype=torch.float16)
+    loss = loss_fn(queries, positives, negatives)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(queries.grad).all()
+    assert torch.isfinite(positives.grad).all()
+
+
+@pytest.mark.parametrize("pooling", ["kd", "average", "attention"])
+def test_pooling_ignores_nonfinite_padding_in_forward_and_backward(pooling):
+    x = torch.tensor([[[2., 4.], [float("nan"), float("inf")]],
+                      [[float("inf"), float("nan")], [float("nan"), float("-inf")]]],
+                     requires_grad=True)
+    mask = torch.tensor([[True, False], [False, False]])
+    if pooling == "kd":
+        result, _ = KDHead.masked_mean(x, mask, dim=1)
+    elif pooling == "average":
+        result = MaskedAvgPooling()(x, mask)
+    else:
+        pool = MaskedAttnPool(2)
+        result = pool(x, mask, dim=1)
+
+    torch.testing.assert_close(result, torch.tensor([[2., 4.], [0., 0.]]))
+    result.sum().backward()
+    assert torch.isfinite(x.grad).all()
+    assert x.grad[~mask].eq(0).all()
+    if pooling == "attention":
+        assert all(torch.isfinite(parameter.grad).all() for parameter in pool.parameters())

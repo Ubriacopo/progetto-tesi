@@ -15,6 +15,7 @@ from torch.utils.data import Dataset, DataLoader
 from transformers import BatchFeature
 
 from base_config import BaseConfig
+from main.core_data.quantization import dequantize_tensor
 from main.utils.logging import make_logger
 
 utils_logger = make_logger("data.utils")
@@ -187,9 +188,7 @@ def dequantize(dequantize_keys: list[str], batch: dict, dtype=torch.float16):
         output[container_key] = {}
         for key, td in container.items():
             if key in dequantize_keys:
-                data = td["data"].to(dtype=dtype, non_blocking=True)
-                data.mul_(td["scales"])  # For optimization reasons (I dislike it)
-
+                data = dequantize_tensor(td["data"], td["scales"], dtype)
                 td = {"data": data, "mask": td["mask"]}
 
             output[container_key][key] = td

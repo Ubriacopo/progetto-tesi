@@ -6,6 +6,7 @@ from torch import nn
 from main.core_data.media.audio import Audio
 from main.core_data.media.text import Text
 from main.core_data.media.video import Video
+from main.model.loss import normalize_embeddings
 from main.utils.data import MaskedValue
 
 
@@ -40,9 +41,9 @@ class MaskedContrastiveModel(nn.Module):
 
     def _process_modality(self, o: Optional[MaskedValue], embedder: nn.Module, device, b):
         if o is not None:
-            emb = nn.functional.normalize(embedder(o["data"]), dim=-1)
-            emb = emb * o["mask"].bool().unsqueeze(-1)
-            return MaskedValue(data=emb, mask=o["mask"].bool())
+            mask = o["mask"].bool()
+            emb = normalize_embeddings(embedder(o["data"])).masked_fill(~mask.unsqueeze(-1), 0)
+            return MaskedValue(data=emb, mask=mask)
 
         empty = torch.zeros(b, self.out_channels, device=device)
         return MaskedValue(data=empty, mask=torch.zeros(b, device=device, dtype=torch.bool))

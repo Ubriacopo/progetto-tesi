@@ -35,10 +35,8 @@ class KDHead(nn.Module):
             m_bool = m_bool.unsqueeze(-1)
 
         m_bool = m_bool.expand_as(x)
-        m = m_bool.to(dtype=x.dtype)
-
-        num = (x * m).sum(dim=dim)
-        den = m.sum(dim=dim)
+        num = x.masked_fill(~m_bool, 0).sum(dim=dim)
+        den = m_bool.sum(dim=dim)
 
         valid = (den > 0)[..., :1]
         # Counts are either zero or >= 1. Tiny epsilons underflow in float16

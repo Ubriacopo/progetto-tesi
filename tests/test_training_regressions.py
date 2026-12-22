@@ -69,13 +69,26 @@ def test_test_step_logs_test_losses_instead_of_validation_losses():
     module.compute_batch_metrics("test")  # EEG-only: no prefusion support pairs.
 
 
+def test_validation_never_logs_checkpoint_mrr_for_nan_embeddings():
+    module = training_module()
+    logs = []
+    module.log = lambda name, *args, **kwargs: logs.append(name)
+    queries = torch.eye(2)
+    queries[1, 1] = float("nan")
+    module._validation_pairs = {"eeg": {"f": [queries], "e": [torch.eye(2)], "b": [torch.eye(2)]}}
+
+    with pytest.raises(ValueError, match="non-finite similarities"):
+        module.on_validation_epoch_end()
+    assert "val/fused/mrr_mean" not in logs
+
+
 class RegressionModel(nn.Module):
     def __init__(self):
         super().__init__()
         self.project = nn.Linear(1, 1)
 
     def forward(self, batch):
-        return batch["assessment", "scores"] * 0 + self.project.weight.flatten()[0]
+        return self.project.weight.reshape(()).expand_as(batch["assessment", "scores"])
 
 
 class TestRegressionTrainer(RegressionTrainer):
@@ -93,6 +106,44 @@ def test_regression_accepts_singleton_batches_and_outputs(batch_size, out_dim):
     assert torch.isfinite(module.training_step(batch))
     assert torch.isfinite(module.validation_step(batch))
     assert torch.isfinite(module.test_step(batch))
+
+
+@pytest.mark.parametrize("stage,step", [
+    ("train", "training_step"), ("val", "validation_step"), ("test", "test_step")
+])
+def test_regression_counts_only_finite_targets(stage, step):
+    module = TestRegressionTrainer(RegressionModel(), seed=1, out_dim=3)
+    nn.init.zeros_(module.model.project.weight)
+    logs = {}
+    module.log = lambda name, value, **kwargs: logs.update({name: kwargs})
+    batch = {"assessment": {"scores": torch.tensor([
+        [2., float("nan"), 4.], [float("inf"), float("nan"), 0.]
+    ])}}
+    run_step = getattr(module, step)
+
+    loss = run_step(batch)
+    assert loss.item() == pytest.approx(20 / 3)
+    assert logs[f"{stage}_loss"]["batch_size"] == 3
+    assert getattr(module, f"{stage}_rmse").compute().item() == pytest.approx((20 / 3) ** .5)
+    if stage == "train":
+        loss.backward()
+        assert module.model.project.weight.grad.item() == pytest.approx(-4)
+    else:
+        assert f"{stage}_rmse_dim_1" not in logs
+        assert getattr(module, f"{stage}_mae_dims")[2].compute().item() == pytest.approx(2)
+
+    logs.clear()
+    empty_batch = {"assessment": {"scores": torch.full((2, 3), float("nan"))}}
+    assert run_step(empty_batch) is None
+    assert not logs
+
+
+def test_moco_does_not_enqueue_nan_for_fp16_zero_embedding():
+    module = training_module()
+    module.moco_init_queue("eeg", dim=2, device="cpu")
+    module.moco_enqueue("eeg", torch.zeros(1, 2, dtype=torch.float16))
+    assert module.moco_queue["eeg"][0].eq(0).all()
+    assert torch.isfinite(module.moco_queue["eeg"]).all()
 
 
 def test_clare_tracks_one_output_dimension():
